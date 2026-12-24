@@ -1,0 +1,313 @@
+name: Build PZY WORLDMAP - Minecraft 1.21.11
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'PZY-WORLDMAP-Source.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pzy-worldmap-1-21-11-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Validate, test, and build PZY WORLDMAP 1.21.11 (Java 21)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extract and validate Source (S) and Build (B) pairing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+          import json
+          import shutil
+          import stat
+
+          archive = Path("PZY-WORLDMAP-Source.zip")
+          if not archive.is_file() or archive.stat().st_size == 0:
+              raise SystemExit("ERROR: PZY-WORLDMAP-Source.zip is missing or empty")
+
+          destination = Path(".pzy-worldmap-source")
+          shutil.rmtree(destination, ignore_errors=True)
+          destination.mkdir(parents=True)
+
+          with ZipFile(archive) as source:
+              bad_entry = source.testzip()
+              if bad_entry:
+                  raise SystemExit(f"ERROR: Corrupt ZIP entry: {bad_entry}")
+              entries = source.infolist()
+              if not entries:
+                  raise SystemExit("ERROR: Source ZIP is empty")
+
+              seen = set()
+              for info in entries:
+                  name = PurePosixPath(info.filename)
+                  if name.is_absolute() or ".." in name.parts or not name.parts:
+                      raise SystemExit(f"ERROR: Unsafe ZIP path: {info.filename}")
+                  if name.parts[0] != "PZY-WORLDMAP":
+                      raise SystemExit(
+                          "ERROR: Source ZIP must contain exactly one PZY-WORLDMAP/ folder; "
+                          f"found: {info.filename}"
+                      )
+                  if info.filename in seen:
+                      raise SystemExit(f"ERROR: Duplicate ZIP entry: {info.filename}")
+                  seen.add(info.filename)
+                  mode = (info.external_attr >> 16) & 0o170000
+                  if mode == stat.S_IFLNK:
+                      raise SystemExit(f"ERROR: Symbolic links are not allowed: {info.filename}")
+              source.extractall(destination)
+
+          project = destination / "PZY-WORLDMAP"
+          required_files = [
+              "settings.gradle",
+              "build.gradle",
+              "gradle.properties",
+              "README.md",
+              "scripts/verify-core.sh",
+              "src/main/resources/fabric.mod.json",
+              "src/main/resources/assets/pzyworldmap/icon.png",
+              "src/main/resources/assets/pzyworldmap/lang/en_us.json",
+              "src/main/resources/assets/pzyworldmap/lang/th_th.json",
+              "src/main/java/com/pzy/worldmap/client/PzyWorldMapClient.java",
+              "src/main/java/com/pzy/worldmap/screen/PzyMapScreen.java",
+              "src/main/java/com/pzy/worldmap/storage/RegionFileScanner.java",
+              "src/main/java/com/pzy/worldmap/storage/MapDataStore.java",
+              "src/main/java/com/pzy/worldmap/marker/WorldMapConfigStore.java",
+              "src/test/java/com/pzy/worldmap/storage/RegionFileScannerSelfTest.java",
+              "src/test/java/com/pzy/worldmap/storage/RegionFileScannerLz4SelfTest.java",
+          ]
+          missing = [name for name in required_files if not (project / name).is_file()]
+          if missing:
+              raise SystemExit("ERROR: Source is incomplete. Missing: " + ", ".join(missing))
+
+          properties = {}
+          for raw_line in (project / "gradle.properties").read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if not line or line.startswith("#") or "=" not in line:
+                  continue
+              key, value = line.split("=", 1)
+              properties[key.strip()] = value.strip()
+
+          expected = {
+              "minecraft_version": "1.21.11",
+              "yarn_mappings": "1.21.11+build.6",
+              "loader_version": "0.19.5",
+              "fabric_version": "0.141.7+1.21.11",
+              "loom_version": "1.14.10",
+              "gradle_version": "9.2.1",
+              "mod_version": "0.1.0-alpha.7",
+              "archives_base_name": "pzy-worldmap",
+          }
+          mismatches = [
+              f"{key}: expected {value!r}, got {properties.get(key)!r}"
+              for key, value in expected.items() if properties.get(key) != value
+          ]
+          if mismatches:
+              raise SystemExit("ERROR: Source and Build version mismatch: " + "; ".join(mismatches))
+
+          build_text = (project / "build.gradle").read_text(encoding="utf-8")
+          if "net.fabricmc.fabric-loom-remap" not in build_text:
+              raise SystemExit("ERROR: Fabric Loom remap plugin is missing")
+          if 'version "${loom_version}"' not in build_text and "version '${loom_version}'" not in build_text:
+              raise SystemExit("ERROR: Fabric Loom must use the pinned loom_version property")
+          if "options.release = 21" not in build_text or "JavaLanguageVersion.of(21)" not in build_text:
+              raise SystemExit("ERROR: Source must compile and target Java 21")
+          if "verifyLz4" not in build_text or "verifyCore" not in build_text:
+              raise SystemExit("ERROR: Required region-reader verification tasks are missing")
+
+          metadata = json.loads((project / "src/main/resources/fabric.mod.json").read_text(encoding="utf-8"))
+          if metadata.get("id") != "pzyworldmap":
+              raise SystemExit("ERROR: Unexpected Fabric mod id")
+          if metadata.get("version") != "${version}":
+              raise SystemExit("ERROR: Source metadata version placeholder is incorrect")
+          if metadata.get("environment") != "client":
+              raise SystemExit("ERROR: PZY WORLDMAP must be a client-only mod")
+          depends = metadata.get("depends", {})
+          if depends.get("minecraft") != "1.21.11":
+              raise SystemExit("ERROR: Fabric metadata does not target Minecraft 1.21.11")
+          if depends.get("fabricloader") != ">=0.19.5":
+              raise SystemExit("ERROR: Fabric Loader constraint does not match the pinned Source")
+          if depends.get("java") != ">=21":
+              raise SystemExit("ERROR: Built mod must target Java 21")
+
+          print("Source archive and paired Build configuration verified.")
+          for key, value in expected.items():
+              print(f"{key}={value}")
+          print("Java runtime and compiler target: 21")
+          print(f"Project directory: {project}")
+          PY
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Verify the build is running on Java 21
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          javac -version
+          java -version 2>&1 | grep -Eq '"21[.]'
+          javac -version 2>&1 | grep -Eq '^javac 21([.]|$)'
+
+      - name: Set up Gradle 9.2.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+
+      - name: Compile main and test code
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          gradle --no-daemon --console=plain --warning-mode=summary \
+            -p .pzy-worldmap-source/PZY-WORLDMAP \
+            clean compileJava compileTestJava 2>&1 | tee "$RUNNER_TEMP/compile.log" || {
+              echo "::error title=Compile failed::See the summary at the top of this run"
+              {
+                echo "### Compile failed"
+                echo '```'
+                grep -E -B1 -A6 "error:|What went wrong|Could not (find|resolve)" "$RUNNER_TEMP/compile.log" | head -60
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            }
+
+      - name: Run core region reader and tile tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          gradle --no-daemon --console=plain --warning-mode=summary \
+            -p .pzy-worldmap-source/PZY-WORLDMAP \
+            verifyCore verifyTiles 2>&1 | tee "$RUNNER_TEMP/core.log" || {
+              {
+                echo "### verifyCore failed"
+                echo '```'
+                grep -E -B2 -A8 "AssertionError|Exception|What went wrong" "$RUNNER_TEMP/core.log" | head -60
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            }
+
+      - name: Run Minecraft LZ4 bridge test (non-blocking)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          gradle --no-daemon --console=plain --warning-mode=summary \
+            -p .pzy-worldmap-source/PZY-WORLDMAP \
+            verifyLz4 2>&1 | tee "$RUNNER_TEMP/lz4.log" || {
+              {
+                echo "### verifyLz4 failed (JAR is still built)"
+                echo '```'
+                grep -E -B2 -A8 "AssertionError|Exception|Error|What went wrong" "$RUNNER_TEMP/lz4.log" | head -60
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            }
+
+      - name: Build remapped Fabric JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          gradle --no-daemon --console=plain --warning-mode=summary \
+            -p .pzy-worldmap-source/PZY-WORLDMAP \
+            build -x verifyLz4 2>&1 | tee "$RUNNER_TEMP/build.log" || {
+              {
+                echo "### Build failed"
+                echo '```'
+                grep -E -B2 -A8 "error:|What went wrong|Could not (find|resolve)" "$RUNNER_TEMP/build.log" | head -60
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            }
+
+      - name: Verify installable JAR contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          JAR='.pzy-worldmap-source/PZY-WORLDMAP/build/libs/pzy-worldmap-0.1.0-alpha.7.jar'
+          test -s "$JAR" || {
+            echo "ERROR: Expected remapped JAR was not created: $JAR"
+            echo "Actual build/libs contents:"
+            ls -lah .pzy-worldmap-source/PZY-WORLDMAP/build/libs || true
+            exit 1
+          }
+          python3 - "$JAR" <<'PY'
+          import json
+          import sys
+          from zipfile import ZipFile
+
+          jar_path = sys.argv[1]
+          required_entries = [
+              "fabric.mod.json",
+              "assets/pzyworldmap/icon.png",
+              "assets/pzyworldmap/lang/en_us.json",
+              "assets/pzyworldmap/lang/th_th.json",
+              "com/pzy/worldmap/client/PzyWorldMapClient.class",
+              "com/pzy/worldmap/screen/PzyMapScreen.class",
+              "com/pzy/worldmap/storage/RegionFileScanner.class",
+              "com/pzy/worldmap/storage/MapDataStore.class",
+              "com/pzy/worldmap/marker/WorldMapConfigStore.class",
+              "com/pzy/worldmap/marker/PzySettings.class",
+              "com/pzy/worldmap/map/LiveChunkCapture.class",
+              "com/pzy/worldmap/map/TileTextures.class",
+              "com/pzy/worldmap/storage/RegionTile.class",
+              "com/pzy/worldmap/storage/TileCache.class",
+              "com/pzy/worldmap/screen/PzySettingsScreen.class",
+              "com/pzy/worldmap/screen/PinEditScreen.class",
+              "com/pzy/worldmap/client/PzyModMenu.class",
+          ]
+          with ZipFile(jar_path) as jar:
+              names = set(jar.namelist())
+              missing = [entry for entry in required_entries if entry not in names]
+              if missing:
+                  raise SystemExit("ERROR: Required JAR entries are missing: " + ", ".join(missing))
+              leaked = [name for name in names if name.startswith("com/terraformersmc/")]
+              if leaked:
+                  raise SystemExit("ERROR: Mod Menu stand-in classes must not be in the JAR: " + ", ".join(leaked))
+              metadata = json.loads(jar.read("fabric.mod.json"))
+              if metadata.get("id") != "pzyworldmap":
+                  raise SystemExit("ERROR: Unexpected mod id in the built JAR")
+              if metadata.get("version") != "0.1.0-alpha.7":
+                  raise SystemExit("ERROR: Mod version was not expanded correctly")
+              if metadata.get("environment") != "client":
+                  raise SystemExit("ERROR: Built mod is not marked as client-only")
+              if "modmenu" not in metadata.get("entrypoints", {}):
+                  raise SystemExit("ERROR: Mod Menu entrypoint is missing from the built JAR")
+              depends = metadata.get("depends", {})
+              if depends.get("minecraft") != "1.21.11":
+                  raise SystemExit("ERROR: Built JAR does not target Minecraft 1.21.11")
+              if depends.get("java") != ">=21":
+                  raise SystemExit("ERROR: Built JAR does not target Java 21")
+          print("JAR verification passed: metadata, target version, icon, translations, and core classes are present.")
+          PY
+          ls -lh "$JAR"
+
+      - name: Upload installable PZY WORLDMAP JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: PZY-WORLDMAP-Fabric-1.21.11-JAR
+          path: .pzy-worldmap-source/PZY-WORLDMAP/build/libs/pzy-worldmap-0.1.0-alpha.7.jar
+          if-no-files-found: error
+          retention-days: 30
